@@ -69,27 +69,47 @@ echo "Identity Center: $INSTANCE_ARN"
 echo "主区域: $IC_REGION"
 echo "Identity Store: $IDENTITY_STORE_ID"
 
-aws sso-admin list-permission-sets \
-  --instance-arn "$INSTANCE_ARN" \
-  --region "$IC_REGION" \
-  --output json > "$WORK_DIR/permission-sets.json"
+find_permission_set() {
+  local token="" page arn name
+  PS_ARN=""
+  while true; do
+    if [ -n "$token" ]; then
+      page=$(aws sso-admin list-permission-sets \
+        --instance-arn "$INSTANCE_ARN" \
+        --region "$IC_REGION" \
+        --no-paginate \
+        --next-token "$token" \
+        --output json)
+    else
+      page=$(aws sso-admin list-permission-sets \
+        --instance-arn "$INSTANCE_ARN" \
+        --region "$IC_REGION" \
+        --no-paginate \
+        --output json)
+    fi
+    while IFS= read -r arn; do
+      [ -z "$arn" ] && continue
+      name=$(aws sso-admin describe-permission-set \
+        --instance-arn "$INSTANCE_ARN" \
+        --permission-set-arn "$arn" \
+        --region "$IC_REGION" \
+        --query 'PermissionSet.Name' \
+        --output text)
+      if [ "$name" = "$PS_NAME" ]; then
+        PS_ARN="$arn"
+        return 0
+      fi
+    done < <(jq -r '.PermissionSets[]?' <<<"$page")
+    token=$(jq -r '.NextToken // empty' <<<"$page")
+    [ -z "$token" ] && return 0
+  done
+}
 
-PS_ARN=""
-while IFS= read -r arn; do
-  [ -z "$arn" ] && continue
-  name=$(aws sso-admin describe-permission-set \
-    --instance-arn "$INSTANCE_ARN" \
-    --permission-set-arn "$arn" \
-    --region "$IC_REGION" \
-    --query 'PermissionSet.Name' \
-    --output text)
-  if [ "$name" = "$PS_NAME" ]; then
-    PS_ARN="$arn"
-    break
-  fi
-done < <(jq -r '.PermissionSets[]?' "$WORK_DIR/permission-sets.json")
-
-if [ -z "$PS_ARN" ]; then
+find_permission_set
+if [ -n "$PS_ARN" ]; then
+  echo "权限集已存在，不重复创建: $PS_ARN"
+else
+  set +e
   PS_ARN=$(aws sso-admin create-permission-set \
     --instance-arn "$INSTANCE_ARN" \
     --name "$PS_NAME" \
@@ -97,10 +117,23 @@ if [ -z "$PS_ARN" ]; then
     --session-duration PT1H \
     --region "$IC_REGION" \
     --query 'PermissionSet.PermissionSetArn' \
-    --output text)
-  echo "已创建权限集: $PS_ARN"
-else
-  echo "权限集已存在: $PS_ARN"
+    --output text 2>"$WORK_DIR/create-ps.err")
+  create_ps_status=$?
+  set -e
+  if [ "$create_ps_status" -eq 0 ]; then
+    echo "已创建权限集: $PS_ARN"
+  elif grep -q -e ConflictException -e 'already exists' "$WORK_DIR/create-ps.err"; then
+    find_permission_set
+    if [ -z "$PS_ARN" ]; then
+      echo "ERROR: 权限集名称已存在，但没有定位到它。"
+      cat "$WORK_DIR/create-ps.err"
+      exit 1
+    fi
+    echo "权限集已存在，不重复创建: $PS_ARN"
+  else
+    cat "$WORK_DIR/create-ps.err"
+    exit 1
+  fi
 fi
 
 cat > "$WORK_DIR/payment-policy.json" << 'EOF'
@@ -184,10 +217,20 @@ aws sso-admin tag-resource \
 echo "已标记 aws-account-info=assignable，会话时长为 1 小时。"
 
 if aws iam get-user --user-name "$IAM_USER" >/dev/null 2>&1; then
-  echo "IAM 用户已存在: $IAM_USER"
+  echo "IAM 用户已存在，不重复创建: $IAM_USER"
 else
-  aws iam create-user --user-name "$IAM_USER"
-  echo "已创建 IAM 用户: $IAM_USER"
+  set +e
+  aws iam create-user --user-name "$IAM_USER" >/dev/null 2>"$WORK_DIR/create-user.err"
+  create_user_status=$?
+  set -e
+  if [ "$create_user_status" -eq 0 ]; then
+    echo "已创建 IAM 用户: $IAM_USER"
+  elif grep -q EntityAlreadyExists "$WORK_DIR/create-user.err"; then
+    echo "IAM 用户已存在，不重复创建: $IAM_USER"
+  else
+    cat "$WORK_DIR/create-user.err"
+    exit 1
+  fi
 fi
 
 aws iam list-user-policies --user-name "$IAM_USER" --output json > "$WORK_DIR/user-policies.json"
