@@ -26,7 +26,18 @@ if [ -z "$DISCOVERY_REGION" ] || [ "$DISCOVERY_REGION" = "None" ]; then
   esac
 fi
 
+MGMT_ID=$(aws organizations describe-organization --output json | jq -r '.Organization.MasterAccountId // .Organization.ManagementAccountId // empty')
+if [ -z "$MGMT_ID" ] || [ "$MGMT_ID" = "null" ]; then
+  echo "ERROR: 没有读到组织管理账号。"
+  exit 1
+fi
+if [ "$ACCOUNT_ID" != "$MGMT_ID" ]; then
+  echo "ERROR: 当前账号 $ACCOUNT_ID 不是组织管理账号 $MGMT_ID 。请在管理账号的 CloudShell 里执行。"
+  exit 1
+fi
+
 echo "当前账号: $ACCOUNT_ID"
+echo "组织管理账号: $MGMT_ID （禁止把权限集和用户分配到这个账号）"
 echo "Partition: $PARTITION"
 echo "正在查找 Identity Center..."
 
@@ -195,7 +206,7 @@ jq -n \
   --arg ps "arn:${PARTITION}:sso:::permissionSet/*/*" \
   --arg instance "$INSTANCE_RESOURCE" \
   --arg accounts "arn:${PARTITION}:sso:::account/*" \
-  --arg payer "arn:${PARTITION}:sso:::account/${ACCOUNT_ID}" \
+  --arg payer "arn:${PARTITION}:sso:::account/${MGMT_ID}" \
   '{
     Version: "2012-10-17",
     Statement: [
@@ -235,7 +246,10 @@ jq -n \
       },
       {
         Effect: "Deny",
-        Action: "sso:CreateAccountAssignment",
+        Action: [
+          "sso:CreateAccountAssignment",
+          "sso:ProvisionPermissionSet"
+        ],
         Resource: $payer
       },
       {
@@ -277,9 +291,15 @@ jq -n \
     ]
   }' > "$WORK_DIR/account-info-sync-policy.json"
 
-jq -e '
+jq -e --arg payer "arn:${PARTITION}:sso:::account/${MGMT_ID}" '
   .Version == "2012-10-17"
   and any(.Statement[]; .Condition.StringEquals["aws:ResourceTag/aws-account-info"] == "assignable")
+  and any(.Statement[];
+    .Effect == "Deny"
+    and .Resource == $payer
+    and ((.Action | if type == "array" then . else [.] end) | index("sso:CreateAccountAssignment"))
+    and ((.Action | if type == "array" then . else [.] end) | index("sso:ProvisionPermissionSet"))
+  )
 ' "$WORK_DIR/account-info-sync-policy.json" >/dev/null
 
 POLICY_SIZE=$(wc -c < "$WORK_DIR/account-info-sync-policy.json" | tr -d ' ')
