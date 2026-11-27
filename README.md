@@ -1,0 +1,9 @@
+# AWS account info setup
+
+在组织的管理账号里打开 CloudShell，执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hikaru1120/aws-account-info/main/setup-management-account.sh | bash
+```
+
+这条命令创建权限集 `get-member-account-info` 和 IAM 用户 `account-info-sync`。Identity Center 用户需要已经存在。脚本不包含访问密钥。
